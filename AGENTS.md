@@ -16,10 +16,12 @@ Guidance for AI coding agents working in this repository.
 - Tests run with no network access and no credentials.
 - Use fakes only. Do not call real providers or services from tests.
 - Every behaviour has a test.
+- CI runs the lockfile, format, lint and test checks on every pull request.
 
 ## Conventions
 
 - Every dependency (runtime, dev, and build) is pinned to an exact version with `==`.
+- GitHub Actions are pinned to a full commit SHA, with the version in a comment.
 - Once Renovate onboarding is merged, version bumps come from Renovate PRs, not by hand. Until then, bump by hand, keeping `==` pins and regenerating `uv.lock`.
 - Add type hints to all functions, including tests.
 - Lint and format with ruff. Run these exact commands before finishing a change:
