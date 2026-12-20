@@ -1,11 +1,28 @@
 import ast
 import importlib.util
 import sys
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import BaseMessage
+from langchain_core.outputs import ChatResult
 
 import software_factory.observability as observability_package
+from software_factory.agents import ArchitectureAgent, ArchitectureRecommendation
+from software_factory.observability import (
+    NodeContext,
+    NoOpObservabilityProvider,
+    ObservabilityProvider,
+    RunContext,
+    RunStatus,
+)
+from software_factory.orchestration import build_graph
+from software_factory.orchestration.graph import ARCHITECTURE_NODE, WorkflowContext
 
 # find_spec locates the package without executing its __init__.py.
 ORCHESTRATION_SPEC = importlib.util.find_spec("software_factory.orchestration")
@@ -157,3 +174,156 @@ def test_relative_imports_resolve_from_module_name(
 )
 def test_good_imports_are_not_reported(source: str) -> None:
     assert disallowed_imports(source, MODULE) == []
+
+
+# Graph behaviour
+
+
+class RecordingProvider(NoOpObservabilityProvider):
+    """Logs every provider call, in order, as ``(method name, arguments)``."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def start_run(
+        self,
+        *,
+        session_id: str,
+        agent_id: str,
+        metadata: Mapping[str, Any] | None = None,
+        run_id: str | None = None,
+    ) -> RunContext:
+        run = super().start_run(
+            session_id=session_id, agent_id=agent_id, metadata=metadata, run_id=run_id
+        )
+        self.calls.append(("start_run", {"run": run}))
+        return run
+
+    def end_run(
+        self,
+        run: RunContext,
+        *,
+        status: RunStatus,
+        error: BaseException | str | None = None,
+    ) -> None:
+        self.calls.append(("end_run", {"run": run, "status": status, "error": error}))
+        super().end_run(run, status=status, error=error)
+
+    def record_metadata(self, run: RunContext, metadata: Mapping[str, Any]) -> None:
+        self.calls.append(("record_metadata", {"run": run, "metadata": metadata}))
+
+    def start_node(self, run: RunContext, name: str) -> NodeContext:
+        node = super().start_node(run, name)
+        self.calls.append(("start_node", {"run": run, "node": node}))
+        return node
+
+    def end_node(self, run: RunContext, node: NodeContext, *, status: RunStatus) -> None:
+        self.calls.append(("end_node", {"run": run, "node": node, "status": status}))
+        super().end_node(run, node, status=status)
+
+    def record_llm_call(
+        self,
+        run: RunContext,
+        *,
+        node: NodeContext | None,
+        model: str | None,
+        messages: Sequence[Mapping[str, Any]],
+        response: str | None,
+        usage: Mapping[str, int] | None,
+        started_at: datetime,
+        ended_at: datetime,
+        error: BaseException | str | None,
+    ) -> None:
+        call = {
+            "run": run,
+            "node": node,
+            "model": model,
+            "messages": messages,
+            "response": response,
+            "usage": usage,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "error": error,
+        }
+        self.calls.append(("record_llm_call", call))
+
+    def record_error(
+        self,
+        run: RunContext,
+        error: BaseException | str,
+        *,
+        node: NodeContext | None = None,
+    ) -> None:
+        self.calls.append(("record_error", {"run": run, "error": error, "node": node}))
+
+    def close(self) -> None:
+        self.calls.append(("close", {}))
+
+
+class ListeningChatModel(GenericFakeChatModel):
+    """Fake chat model that passes the last message it receives to ``on_prompt``."""
+
+    on_prompt: Callable[[str], None]
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        self.on_prompt(str(messages[-1].content))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def recommendation(summary: str) -> ArchitectureRecommendation:
+    return ArchitectureRecommendation(summary=summary, components=["api"], rationale="simple")
+
+
+def workflow_context(
+    provider: ObservabilityProvider,
+    reply: ArchitectureRecommendation,
+    on_prompt: Callable[[str], None] = lambda _: None,
+) -> WorkflowContext:
+    llm = ListeningChatModel(messages=iter([reply.model_dump_json()]), on_prompt=on_prompt)
+    agent = ArchitectureAgent(llm)
+    run = provider.start_run(session_id="session-1", agent_id=agent.agent_id)
+    return WorkflowContext(agent=agent, provider=provider, run=run)
+
+
+def test_graph_returns_recommendation_and_tracks_the_node() -> None:
+    provider = RecordingProvider()
+    expected = recommendation("todo app")
+
+    def on_prompt(prompt: str) -> None:
+        provider.calls.append(("llm", {"prompt": prompt}))
+
+    context = workflow_context(provider, expected, on_prompt)
+    state = build_graph().invoke({"requirement": "build a todo app"}, context=context)
+
+    assert state["recommendation"] == expected
+    assert [name for name, _ in provider.calls] == ["start_run", "start_node", "llm", "end_node"]
+    _, started, prompted, ended = (arguments for _, arguments in provider.calls)
+    assert started["run"] is context.run
+    assert started["node"].name == ARCHITECTURE_NODE
+    assert prompted["prompt"] == "build a todo app"
+    assert ended["run"] is context.run
+    assert ended["node"] is started["node"]
+    assert ended["status"] == RunStatus.SUCCEEDED
+
+
+def test_graph_runs_with_noop_provider() -> None:
+    expected = recommendation("todo app")
+    context = workflow_context(NoOpObservabilityProvider(), expected)
+    state = build_graph().invoke({"requirement": "build a todo app"}, context=context)
+    assert state["recommendation"] == expected
+
+
+def test_compiled_graph_is_reusable_with_a_new_context() -> None:
+    graph = build_graph()
+    for summary in ("first", "second"):
+        provider = RecordingProvider()
+        context = workflow_context(provider, recommendation(summary))
+        state = graph.invoke({"requirement": "build a todo app"}, context=context)
+        assert state["recommendation"] == recommendation(summary)
+        assert [name for name, _ in provider.calls] == ["start_run", "start_node", "end_node"]
