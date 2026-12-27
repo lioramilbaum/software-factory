@@ -8,7 +8,10 @@ Open-source framework for building an agentic Software Factory, including orches
 
 ## Installation
 
+`mise install` installs the uv version that CI uses, pinned in `mise.toml`. If mise is not activated in your shell, prefix commands with `mise exec --`, for example `mise exec -- uv sync`.
+
 ```sh
+mise install
 uv sync
 ```
 
