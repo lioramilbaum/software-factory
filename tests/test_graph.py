@@ -2,18 +2,19 @@ import ast
 import importlib.util
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatResult
 
 import software_factory.observability as observability_package
-from software_factory.agents import ArchitectureAgent, ArchitectureRecommendation
+from software_factory.agents import AgentError, ArchitectureAgent, ArchitectureRecommendation
+from software_factory.agents.architecture import SYSTEM_PROMPT
 from software_factory.observability import (
     NodeContext,
     NoOpObservabilityProvider,
@@ -282,10 +283,11 @@ def recommendation(summary: str) -> ArchitectureRecommendation:
 
 def workflow_context(
     provider: ObservabilityProvider,
-    reply: ArchitectureRecommendation,
+    reply: ArchitectureRecommendation | AIMessage,
     on_prompt: Callable[[str], None] = lambda _: None,
 ) -> WorkflowContext:
-    llm = ListeningChatModel(messages=iter([reply.model_dump_json()]), on_prompt=on_prompt)
+    message = reply if isinstance(reply, AIMessage) else AIMessage(reply.model_dump_json())
+    llm = ListeningChatModel(messages=iter([message]), on_prompt=on_prompt)
     agent = ArchitectureAgent(llm)
     run = provider.start_run(session_id="session-1", agent_id=agent.agent_id)
     return WorkflowContext(agent=agent, provider=provider, run=run)
@@ -302,8 +304,14 @@ def test_graph_returns_recommendation_and_tracks_the_node() -> None:
     state = build_graph().invoke({"requirement": "build a todo app"}, context=context)
 
     assert state["recommendation"] == expected
-    assert [name for name, _ in provider.calls] == ["start_run", "start_node", "llm", "end_node"]
-    _, started, prompted, ended = (arguments for _, arguments in provider.calls)
+    assert [name for name, _ in provider.calls] == [
+        "start_run",
+        "start_node",
+        "llm",
+        "record_llm_call",
+        "end_node",
+    ]
+    _, started, prompted, _, ended = (arguments for _, arguments in provider.calls)
     assert started["run"] is context.run
     assert started["node"].name == ARCHITECTURE_NODE
     assert prompted["prompt"] == "build a todo app"
@@ -326,4 +334,62 @@ def test_compiled_graph_is_reusable_with_a_new_context() -> None:
         context = workflow_context(provider, recommendation(summary))
         state = graph.invoke({"requirement": "build a todo app"}, context=context)
         assert state["recommendation"] == recommendation(summary)
-        assert [name for name, _ in provider.calls] == ["start_run", "start_node", "end_node"]
+        assert [name for name, _ in provider.calls] == [
+            "start_run",
+            "start_node",
+            "record_llm_call",
+            "end_node",
+        ]
+
+
+def test_llm_call_is_forwarded_to_the_provider() -> None:
+    provider = RecordingProvider()
+    expected = recommendation("todo app")
+    reply = AIMessage(
+        expected.model_dump_json(),
+        usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        response_metadata={"model_name": "fake-1"},
+    )
+    prompted_at: list[datetime] = []
+
+    def on_prompt(_: str) -> None:
+        prompted_at.append(datetime.now(UTC))
+
+    context = workflow_context(provider, reply, on_prompt)
+    build_graph().invoke({"requirement": "build a todo app"}, context=context)
+
+    names = [name for name, _ in provider.calls]
+    assert names == ["start_run", "start_node", "record_llm_call", "end_node"]
+    _, started, recorded, _ = (arguments for _, arguments in provider.calls)
+    assert recorded["run"] is context.run
+    assert recorded["node"] is started["node"]
+    assert recorded["model"] == "fake-1"
+    assert recorded["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "build a todo app"},
+    ]
+    assert recorded["response"] == expected.model_dump_json()
+    assert recorded["usage"] == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    assert recorded["error"] is None
+    assert recorded["started_at"] <= prompted_at[0] <= recorded["ended_at"]
+
+
+def test_failed_llm_call_is_forwarded_to_the_provider() -> None:
+    provider = RecordingProvider()
+
+    def on_prompt(_: str) -> None:
+        raise RuntimeError("llm down")
+
+    context = workflow_context(provider, recommendation("todo app"), on_prompt)
+    with pytest.raises(AgentError, match="LLM call failed"):
+        build_graph().invoke({"requirement": "build a todo app"}, context=context)
+
+    recorded = [arguments for name, arguments in provider.calls if name == "record_llm_call"]
+    assert len(recorded) == 1
+    assert recorded[0]["error"] == "RuntimeError: llm down"
+    assert recorded[0]["response"] is None
+    assert recorded[0]["usage"] is None
+    assert recorded[0]["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "build a todo app"},
+    ]
